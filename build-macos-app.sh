@@ -31,13 +31,14 @@ find_key() {
   return 1
 }
 
-API_KEY="$(find_key || true)"
-if [[ -z "$API_KEY" ]]; then
-  print -u2 "未找到 DEEPSEEK_API_KEY。可先执行：DEEPSEEK_API_KEY='你的密钥' ./build-macos-app.sh"
-  exit 1
+if [[ "${1:-}" == "--install" ]]; then
+  API_KEY="$(find_key || true)"
+  if [[ -z "$API_KEY" ]]; then
+    print -u2 "未找到 DEEPSEEK_API_KEY。请先配置密钥再安装。"
+    exit 1
+  fi
 fi
 
-/bin/rm -rf "$BUILD_DIR"
 /bin/mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$ICONSET_DIR"
 
 if [[ ! -x "$WORKER_DIR/TrPaperWorker" ]]; then
@@ -45,14 +46,15 @@ if [[ ! -x "$WORKER_DIR/TrPaperWorker" ]]; then
 fi
 
 /usr/bin/clang -fobjc-arc -O2 -mmacosx-version-min=13.0 \
-  -framework AppKit -framework Security -framework UniformTypeIdentifiers \
-  "$SCRIPT_DIR/main.m" -o "$MACOS_DIR/TrPaper"
+  -framework AppKit -framework Security -framework UniformTypeIdentifiers -framework ApplicationServices \
+  "$SCRIPT_DIR/main.m" "$SCRIPT_DIR/QuickSelection.m" "$SCRIPT_DIR/QuickPanel.m" \
+  "$SCRIPT_DIR/QuickTranslator.m" "$SCRIPT_DIR/QuickTranslation.m" -o "$MACOS_DIR/TrPaper"
 
 /usr/bin/clang -fobjc-arc -O2 -mmacosx-version-min=13.0 -framework AppKit \
   "$SCRIPT_DIR/icon_generator.m" -o "$BUILD_DIR/icon-generator"
 
 for pixels in 16 32 64 128 256 512 1024; do
-  "$BUILD_DIR/icon-generator" "$BUILD_DIR/icon-${pixels}.png" "$pixels"
+  "$BUILD_DIR/icon-generator" "$BUILD_DIR/icon-${pixels}.png" "$pixels" "$SCRIPT_DIR/assets/FoldedT.png"
 done
 /bin/cp "$BUILD_DIR/icon-16.png" "$ICONSET_DIR/icon_16x16.png"
 /bin/cp "$BUILD_DIR/icon-32.png" "$ICONSET_DIR/icon_16x16@2x.png"

@@ -1,8 +1,9 @@
 #import <Cocoa/Cocoa.h>
 #import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import "QuickTranslation.h"
 
-static NSString *const TrPaperVersion = @"3.2.0";
+static NSString *const TrPaperVersion = @"3.3.4";
 static NSString *const TrPaperKeychainService = @"com.essaypod.trpaper.deepseek";
 
 static NSString *LoadDeepSeekAPIKey(void) {
@@ -25,12 +26,12 @@ static NSString *LoadDeepSeekAPIKey(void) {
 
 @protocol TrPaperDropDelegate <NSObject>
 - (void)didDropPDFAtURL:(NSURL *)url;
+- (void)choosePDF:(id)sender;
 @end
 
 @interface DropZoneView : NSView <NSDraggingDestination>
 @property(nonatomic, weak) id<TrPaperDropDelegate> dropDelegate;
-@property(nonatomic, strong) NSTextField *headline;
-@property(nonatomic, strong) NSTextField *detail;
+@property(nonatomic, assign) BOOL acceptsFiles;
 @property(nonatomic, assign) BOOL highlighted;
 @end
 
@@ -38,63 +39,70 @@ static NSString *LoadDeepSeekAPIKey(void) {
 - (instancetype)initWithFrame:(NSRect)frameRect {
     self = [super initWithFrame:frameRect];
     if (!self) return nil;
-    self.wantsLayer = YES;
-    self.layer.cornerRadius = 18.0;
-    self.layer.borderWidth = 1.5;
-    self.layer.borderColor = [NSColor colorWithWhite:0.82 alpha:1].CGColor;
-    self.layer.backgroundColor = [NSColor colorWithWhite:0.975 alpha:1].CGColor;
     [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
-
-    self.headline = [NSTextField labelWithString:@"拖入论文 PDF"];
-    self.headline.font = [NSFont systemFontOfSize:18 weight:NSFontWeightSemibold];
-    self.headline.textColor = [NSColor colorWithWhite:0.15 alpha:1];
-    self.headline.alignment = NSTextAlignmentCenter;
-    [self addSubview:self.headline];
-
-    self.detail = [NSTextField labelWithString:@"或点击下方按钮选择文件"];
-    self.detail.font = [NSFont systemFontOfSize:12 weight:NSFontWeightRegular];
-    self.detail.textColor = [NSColor colorWithWhite:0.48 alpha:1];
-    self.detail.alignment = NSTextAlignmentCenter;
-    [self addSubview:self.detail];
     return self;
 }
 
-- (void)layout {
-    [super layout];
-    CGFloat width = self.bounds.size.width;
-    self.headline.frame = NSMakeRect(20, self.bounds.size.height / 2 + 3, width - 40, 28);
-    self.detail.frame = NSMakeRect(20, self.bounds.size.height / 2 - 25, width - 40, 20);
+- (void)drawRect:(NSRect)dirtyRect {
+    NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1, 1)
+                                                            xRadius:16 yRadius:16];
+    [NSColor.controlBackgroundColor setFill];
+    [outline fill];
+    if (self.highlighted) {
+        [[NSColor.controlAccentColor colorWithAlphaComponent:0.09] setFill];
+        [outline fill];
+    }
+    [(self.highlighted ? NSColor.controlAccentColor : NSColor.separatorColor) setStroke];
+    outline.lineWidth = self.highlighted ? 2 : 1;
+    [outline stroke];
 }
 
-- (BOOL)containsPDF:(id<NSDraggingInfo>)sender {
-    NSURL *url = [NSURL URLFromPasteboard:sender.draggingPasteboard];
-    return url && [url.pathExtension.lowercaseString isEqualToString:@"pdf"];
+// Let native buttons keep their own click handling, including keyboard focus.
+- (NSView *)hitTest:(NSPoint)point {
+    NSView *hit = [super hitTest:point];
+    if (!hit || !self.acceptsFiles) return hit;
+    for (NSView *view = hit; view && view != self; view = view.superview) {
+        if ([view isKindOfClass:NSButton.class]) return hit;
+    }
+    return self;
+}
+
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+
+- (void)mouseDown:(NSEvent *)event {
+    if (self.acceptsFiles) [self.dropDelegate choosePDF:self];
+}
+
+- (NSURL *)droppedPDF:(id<NSDraggingInfo>)sender {
+    if (!self.acceptsFiles) return nil;
+    NSArray<NSURL *> *files = [sender.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+                                                                       options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    if (files.count != 1 || ![files.firstObject.pathExtension.lowercaseString isEqualToString:@"pdf"]) return nil;
+    return files.firstObject;
 }
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-    if (![self containsPDF:sender]) return NSDragOperationNone;
+    if (![self droppedPDF:sender]) return NSDragOperationNone;
     self.highlighted = YES;
-    self.layer.borderColor = [NSColor colorWithRed:0.18 green:0.55 blue:0.72 alpha:1].CGColor;
-    self.layer.backgroundColor = [NSColor colorWithRed:0.93 green:0.97 blue:0.99 alpha:1].CGColor;
+    self.needsDisplay = YES;
     return NSDragOperationCopy;
 }
 
 - (void)draggingExited:(nullable id<NSDraggingInfo>)sender {
     self.highlighted = NO;
-    self.layer.borderColor = [NSColor colorWithWhite:0.82 alpha:1].CGColor;
-    self.layer.backgroundColor = [NSColor colorWithWhite:0.975 alpha:1].CGColor;
+    self.needsDisplay = YES;
 }
 
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    NSURL *url = [NSURL URLFromPasteboard:sender.draggingPasteboard];
+    NSURL *url = [self droppedPDF:sender];
     [self draggingExited:nil];
-    if (!url || ![url.pathExtension.lowercaseString isEqualToString:@"pdf"]) return NO;
+    if (!url) return NO;
     [self.dropDelegate didDropPDFAtURL:url];
     return YES;
 }
 @end
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, TrPaperDropDelegate, NSURLSessionTaskDelegate>
+@interface AppDelegate : NSObject <NSApplicationDelegate, TrPaperDropDelegate>
 @property(nonatomic, strong) NSWindow *window;
 @property(nonatomic, strong) DropZoneView *dropZone;
 @property(nonatomic, strong) NSButton *chooseButton;
@@ -103,7 +111,8 @@ static NSString *LoadDeepSeekAPIKey(void) {
 @property(nonatomic, strong) NSButton *resetButton;
 @property(nonatomic, strong) NSTextField *fileLabel;
 @property(nonatomic, strong) NSTextField *statusLabel;
-@property(nonatomic, strong) NSTextField *usageLabel;
+@property(nonatomic, strong) NSImageView *fileIcon;
+@property(nonatomic, strong) NSStackView *actions;
 @property(nonatomic, strong) NSProgressIndicator *progress;
 @property(nonatomic, strong) NSURLSession *session;
 @property(nonatomic, strong) NSURL *selectedPDF;
@@ -113,155 +122,180 @@ static NSString *LoadDeepSeekAPIKey(void) {
 @property(nonatomic, strong) NSMutableData *workerBuffer;
 @property(nonatomic, copy) NSString *pendingWorkerError;
 @property(nonatomic, assign) BOOL working;
+@property(nonatomic, strong) TPQuickTranslation *quick;
 @end
 
 @implementation AppDelegate
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [self buildWindow];
-    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration defaultSessionConfiguration];
-    configuration.timeoutIntervalForRequest = 120;
-    configuration.timeoutIntervalForResource = 60 * 60;
-    configuration.HTTPAdditionalHeaders = @{@"User-Agent": [NSString stringWithFormat:@"TrPaper/%@", TrPaperVersion]};
-    self.session = [NSURLSession sessionWithConfiguration:configuration
-                                                 delegate:self
-                                            delegateQueue:NSOperationQueue.mainQueue];
-    self.apiKey = [self loadAPIKey];
-    if (self.apiKey.length == 0) {
-        [self setStatus:@"未找到 DeepSeek API 密钥，请重新运行构建脚本。" error:YES];
-        self.chooseButton.enabled = NO;
-    } else {
-        [self checkUsage];
-    }
+    self.apiKey = LoadDeepSeekAPIKey();
+    self.quick = [[TPQuickTranslation alloc] initWithAPIKey:self.apiKey];
+    [self installMenu];
+    [self reset:nil];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    if (self.apiKey.length) [self checkConnection];
 }
 
-- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { return YES; }
+- (void)installMenu {
+    NSMenu *bar = [NSMenu new];
+    NSMenuItem *app = [bar addItemWithTitle:@"TrPaper" action:NULL keyEquivalent:@""];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"TrPaper"];
+    app.submenu = menu;
+    [menu addItemWithTitle:@"显示 PDF 翻译窗口" action:@selector(showPDF:) keyEquivalent:@"1"].target = self;
+    [menu addItemWithTitle:@"划词翻译…  ⌘C C" action:@selector(openInput:) keyEquivalent:@"2"].target = self.quick;
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"隐藏 TrPaper" action:@selector(hide:) keyEquivalent:@"h"];
+    [menu addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
+    [menu addItemWithTitle:@"退出 TrPaper" action:@selector(terminate:) keyEquivalent:@"q"];
+    NSApp.mainMenu = bar;
+}
 
-- (NSTextField *)label:(NSString *)text size:(CGFloat)size weight:(NSFontWeight)weight color:(NSColor *)color {
-    NSTextField *label = [NSTextField labelWithString:text];
+- (void)applicationDidBecomeActive:(NSNotification *)notification { [self.quick refreshAccess]; }
+- (void)applicationWillTerminate:(NSNotification *)notification { [self.quick stop]; }
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { return NO; }
+- (void)showPDF:(id)sender {
+    if (self.window.miniaturized) [self.window deminiaturize:nil];
+    [self.window makeKeyAndOrderFront:nil];
+}
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
+    [self showPDF:nil];
+    return NO;
+}
+- (void)showQuick:(id)sender { [self.quick openInput:sender]; }
+
+- (NSTextField *)labelWithSize:(CGFloat)size weight:(NSFontWeight)weight {
+    NSTextField *label = [NSTextField labelWithString:@""];
     label.font = [NSFont systemFontOfSize:size weight:weight];
-    label.textColor = color;
+    label.alignment = NSTextAlignmentCenter;
     label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    [label.widthAnchor constraintEqualToConstant:424].active = YES;
     return label;
 }
 
-- (NSButton *)button:(NSString *)title action:(SEL)action primary:(BOOL)primary {
+- (NSButton *)button:(NSString *)title action:(SEL)action {
     NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
     button.bezelStyle = NSBezelStyleRounded;
     button.controlSize = NSControlSizeLarge;
-    if (@available(macOS 11.0, *)) {
-        button.bezelColor = primary ? [NSColor colorWithRed:0.12 green:0.34 blue:0.48 alpha:1] : nil;
-    }
-    button.keyEquivalent = primary ? @"\r" : @"";
+    [button.widthAnchor constraintGreaterThanOrEqualToConstant:114].active = YES;
     return button;
 }
 
 - (void)buildWindow {
-    NSRect frame = NSMakeRect(0, 0, 720, 570);
+    NSRect frame = NSMakeRect(0, 0, 536, 294);
     self.window = [[NSWindow alloc] initWithContentRect:frame
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
     self.window.title = @"TrPaper";
+    self.window.releasedWhenClosed = NO;
+    NSButton *quick = [NSButton buttonWithTitle:@"划词翻译" target:self action:@selector(showQuick:)];
+    quick.bordered = NO;
+    quick.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    quick.contentTintColor = NSColor.controlAccentColor;
+    quick.toolTip = @"选中文字，按住 Command（⌘）连按两次 C";
+    quick.frame = NSMakeRect(0, 0, 80, 25);
+    NSTitlebarAccessoryViewController *accessory = [NSTitlebarAccessoryViewController new];
+    accessory.layoutAttribute = NSLayoutAttributeRight;
+    accessory.view = quick;
+    [self.window addTitlebarAccessoryViewController:accessory];
     self.window.titlebarAppearsTransparent = YES;
     self.window.movableByWindowBackground = YES;
-    self.window.backgroundColor = [NSColor colorWithWhite:0.965 alpha:1];
     [self.window center];
 
     NSView *content = self.window.contentView;
-    NSTextField *eyebrow = [self label:@"TRPAPER · DEEPSEEK FLASH" size:11 weight:NSFontWeightBold color:[NSColor colorWithRed:0.18 green:0.55 blue:0.72 alpha:1]];
-    eyebrow.frame = NSMakeRect(48, 505, 180, 18);
-    [content addSubview:eyebrow];
-    NSTextField *title = [self label:@"论文翻译，就这一件事。" size:28 weight:NSFontWeightSemibold color:[NSColor colorWithWhite:0.10 alpha:1]];
-    title.frame = NSMakeRect(48, 461, 500, 40);
-    [content addSubview:title];
-    NSTextField *subtitle = [self label:@"识别论文版面，DeepSeek 分段翻译，并写回原始 PDF。" size:13 weight:NSFontWeightRegular color:[NSColor colorWithWhite:0.44 alpha:1]];
-    subtitle.frame = NSMakeRect(49, 434, 590, 22);
-    [content addSubview:subtitle];
-
-    self.dropZone = [[DropZoneView alloc] initWithFrame:NSMakeRect(48, 205, 624, 205)];
+    self.dropZone = [[DropZoneView alloc] initWithFrame:NSInsetRect(content.bounds, 20, 20)];
     self.dropZone.dropDelegate = self;
     [content addSubview:self.dropZone];
 
-    self.chooseButton = [self button:@"选择 PDF" action:@selector(choosePDF:) primary:NO];
-    self.chooseButton.frame = NSMakeRect(48, 151, 132, 38);
-    [content addSubview:self.chooseButton];
-    self.fileLabel = [self label:@"尚未选择文件" size:12 weight:NSFontWeightMedium color:[NSColor colorWithWhite:0.38 alpha:1]];
-    self.fileLabel.frame = NSMakeRect(196, 157, 475, 22);
-    [content addSubview:self.fileLabel];
+    self.fileIcon = [[NSImageView alloc] init];
+    self.fileIcon.imageScaling = NSImageScaleProportionallyDown;
+    self.fileLabel = [self labelWithSize:17 weight:NSFontWeightSemibold];
+    self.statusLabel = [self labelWithSize:13 weight:NSFontWeightRegular];
+    self.statusLabel.maximumNumberOfLines = 2;
+    self.statusLabel.cell.wraps = YES;
+    self.statusLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    self.statusLabel.preferredMaxLayoutWidth = 424;
 
-    self.progress = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(48, 121, 624, 6)];
+    self.progress = [[NSProgressIndicator alloc] init];
     self.progress.style = NSProgressIndicatorStyleBar;
     self.progress.indeterminate = NO;
     self.progress.minValue = 0;
     self.progress.maxValue = 100;
-    self.progress.doubleValue = 0;
-    [content addSubview:self.progress];
 
-    self.statusLabel = [self label:@"准备就绪" size:12 weight:NSFontWeightRegular color:[NSColor colorWithWhite:0.42 alpha:1]];
-    self.statusLabel.frame = NSMakeRect(48, 87, 470, 22);
-    [content addSubview:self.statusLabel];
-    self.usageLabel = [self label:@"正在连接 DeepSeek…" size:10 weight:NSFontWeightRegular color:[NSColor colorWithWhite:0.55 alpha:1]];
-    self.usageLabel.alignment = NSTextAlignmentRight;
-    self.usageLabel.frame = NSMakeRect(420, 88, 252, 18);
-    [content addSubview:self.usageLabel];
+    self.chooseButton = [self button:@"选择 PDF…" action:@selector(choosePDF:)];
+    self.translateButton = [self button:@"开始翻译" action:@selector(startTranslation:)];
+    self.resetButton = [self button:@"翻译另一篇" action:@selector(reset:)];
+    self.revealButton = [self button:@"在 Finder 中显示" action:@selector(revealOutput:)];
+    self.actions = [NSStackView stackViewWithViews:@[self.chooseButton, self.translateButton, self.resetButton, self.revealButton]];
+    self.actions.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    self.actions.distribution = NSStackViewDistributionFill;
+    [self.actions setHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.actions.spacing = 10;
+    self.actions.detachesHiddenViews = YES;
 
-    self.translateButton = [self button:@"开始翻译" action:@selector(startTranslation:) primary:YES];
-    self.translateButton.frame = NSMakeRect(48, 32, 160, 42);
-    self.translateButton.enabled = NO;
-    [content addSubview:self.translateButton];
-    self.revealButton = [self button:@"在 Finder 中显示" action:@selector(revealOutput:) primary:NO];
-    self.revealButton.frame = NSMakeRect(222, 32, 168, 42);
-    self.revealButton.hidden = YES;
-    [content addSubview:self.revealButton];
-    self.resetButton = [self button:@"翻译另一篇" action:@selector(reset:) primary:NO];
-    self.resetButton.frame = NSMakeRect(404, 32, 132, 42);
-    self.resetButton.hidden = YES;
-    [content addSubview:self.resetButton];
-
-    NSTextField *billing = [self label:@"本机版面识别 · 3 路并行翻译 · 保留图片与公式" size:9 weight:NSFontWeightRegular color:[NSColor colorWithWhite:0.62 alpha:1]];
-    billing.alignment = NSTextAlignmentRight;
-    billing.frame = NSMakeRect(430, 43, 242, 16);
-    [content addSubview:billing];
+    NSStackView *stack = [NSStackView stackViewWithViews:@[self.fileIcon, self.fileLabel, self.statusLabel, self.progress, self.actions]];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeCenterX;
+    stack.detachesHiddenViews = YES;
+    stack.spacing = 8;
+    [stack setCustomSpacing:16 afterView:self.fileIcon];
+    [stack setCustomSpacing:20 afterView:self.statusLabel];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.dropZone addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.centerXAnchor constraintEqualToAnchor:self.dropZone.centerXAnchor],
+        [stack.centerYAnchor constraintEqualToAnchor:self.dropZone.centerYAnchor],
+        [self.fileIcon.widthAnchor constraintEqualToConstant:56],
+        [self.fileIcon.heightAnchor constraintEqualToConstant:48],
+        [self.progress.widthAnchor constraintEqualToConstant:310],
+    ]];
 }
 
-- (NSString *)loadAPIKey {
-    return LoadDeepSeekAPIKey();
+- (void)setSymbol:(NSString *)symbol color:(NSColor *)color {
+    NSImage *image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+    self.fileIcon.image = [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:38 weight:NSFontWeightRegular]];
+    self.fileIcon.contentTintColor = color;
 }
 
-- (NSString *)apiBaseURL {
-    return @"https://api.deepseek.com";
+- (void)updateActions {
+    BOOL completed = !self.working && self.outputPDF != nil;
+    BOOL canChoose = !self.working && self.apiKey.length > 0;
+    self.dropZone.acceptsFiles = canChoose;
+    self.actions.hidden = self.working;
+    self.progress.hidden = !self.working;
+    self.chooseButton.hidden = completed;
+    self.chooseButton.enabled = canChoose;
+    self.chooseButton.title = self.selectedPDF ? @"更换文件…" : @"选择 PDF…";
+    self.translateButton.hidden = !self.selectedPDF || completed;
+    self.translateButton.enabled = canChoose && self.selectedPDF && !completed;
+    self.revealButton.hidden = !completed;
+    self.resetButton.hidden = !completed;
+    // Only the current primary action handles Return, even if other controls are detached.
+    self.chooseButton.keyEquivalent = !self.selectedPDF && canChoose ? @"\r" : @"";
+    self.translateButton.keyEquivalent = self.translateButton.enabled ? @"\r" : @"";
+    self.revealButton.keyEquivalent = completed ? @"\r" : @"";
 }
 
-- (NSMutableURLRequest *)requestForPath:(NSString *)path method:(NSString *)method {
-    NSURL *URL = [NSURL URLWithString:[NSString stringWithFormat:@"%@%@", self.apiBaseURL, path]];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:URL];
-    request.HTTPMethod = method;
+- (void)checkConnection {
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.timeoutIntervalForRequest = 15;
+    configuration.HTTPAdditionalHeaders = @{@"User-Agent": [NSString stringWithFormat:@"TrPaper/%@", TrPaperVersion]};
+    self.session = [NSURLSession sessionWithConfiguration:configuration delegate:nil delegateQueue:NSOperationQueue.mainQueue];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://api.deepseek.com/models"]];
     [request setValue:[NSString stringWithFormat:@"Bearer %@", self.apiKey] forHTTPHeaderField:@"Authorization"];
-    return request;
-}
-
-- (void)checkUsage {
-    NSMutableURLRequest *request = [self requestForPath:@"/models" method:@"GET"];
-    NSURLSessionDataTask *task = [self.session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    [[self.session dataTaskWithRequest:request completionHandler:^(__unused NSData *data, NSURLResponse *response, NSError *error) {
         NSHTTPURLResponse *HTTP = (NSHTTPURLResponse *)response;
-        if (error || HTTP.statusCode != 200) {
-            self.usageLabel.stringValue = @"DeepSeek 连接失败";
-            return;
-        }
-        NSDictionary *JSON = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        NSArray *models = JSON[@"data"];
-        BOOL found = NO;
-        for (NSDictionary *model in models) if ([model[@"id"] isEqualToString:@"deepseek-flash"]) found = YES;
-        self.usageLabel.stringValue = found ? @"DeepSeek Flash 已连接" : @"DeepSeek 已连接";
-    }];
-    [task resume];
+        // A late connectivity response must never overwrite a file error or a running task.
+        if (self.selectedPDF || !self.statusLabel.hidden || (!error && HTTP.statusCode == 200)) return;
+        NSString *message = HTTP.statusCode == 401 ? @"DeepSeek 密钥无效，请检查密钥。" : @"无法连接 DeepSeek，请检查网络。";
+        [self setStatus:message error:YES];
+    }] resume];
 }
 
 - (void)choosePDF:(id)sender {
-    if (self.working) return;
+    if (self.working || !self.apiKey.length || self.window.attachedSheet) return;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.allowsMultipleSelection = NO;
     panel.canChooseDirectories = NO;
@@ -276,45 +310,42 @@ static NSString *LoadDeepSeekAPIKey(void) {
 - (void)didDropPDFAtURL:(NSURL *)url { [self selectPDF:url]; }
 
 - (void)selectPDF:(NSURL *)url {
-    if (self.working) return;
+    if (self.working || !self.apiKey.length) return;
     NSNumber *size = nil;
     [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
-    if (![url.pathExtension.lowercaseString isEqualToString:@"pdf"]) {
+    if (!url.isFileURL || ![url.pathExtension.lowercaseString isEqualToString:@"pdf"]) {
         [self setStatus:@"请选择 PDF 文件。" error:YES];
         return;
     }
     NSUInteger maxBytes = 200 * 1024 * 1024;
     if (size.unsignedIntegerValue > maxBytes) {
-        [self setStatus:[NSString stringWithFormat:@"文件过大：当前账户单个 PDF 上限为 %lu MB。", maxBytes / 1024 / 1024] error:YES];
+        [self setStatus:@"请选择不超过 200 MB 的 PDF。" error:YES];
         return;
     }
-    NSData *prefix = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:nil];
-    if (prefix.length < 5 || memcmp(prefix.bytes, "%PDF-", 5) != 0) {
+    if (![self isValidPDF:url]) {
         [self setStatus:@"这个文件不是有效的 PDF。" error:YES];
         return;
     }
     self.selectedPDF = url;
     self.outputPDF = nil;
-    self.fileLabel.stringValue = [NSString stringWithFormat:@"%@ · %.1f MB", url.lastPathComponent, size.doubleValue / 1024.0 / 1024.0];
-    self.dropZone.headline.stringValue = @"论文已就绪";
-    self.dropZone.detail.stringValue = @"可重新拖入另一份 PDF 替换";
-    self.translateButton.enabled = YES;
-    self.revealButton.hidden = YES;
-    self.resetButton.hidden = YES;
+    self.fileLabel.stringValue = url.lastPathComponent;
+    self.fileLabel.toolTip = url.path;
+    self.translateButton.title = @"开始翻译";
     self.progress.doubleValue = 0;
-    [self setStatus:@"点击“开始翻译”后进行本地版面识别和分段翻译。" error:NO];
+    [self setSymbol:@"doc.text" color:NSColor.controlAccentColor];
+    [self setStatus:[NSByteCountFormatter stringFromByteCount:size.longLongValue countStyle:NSByteCountFormatterCountStyleFile] error:NO];
+    [self updateActions];
 }
 
 - (void)startTranslation:(id)sender {
-    if (!self.selectedPDF || self.working) return;
+    if (!self.selectedPDF || self.working || self.outputPDF || !self.apiKey.length) return;
     self.working = YES;
-    self.translateButton.enabled = NO;
-    self.chooseButton.enabled = NO;
-    self.progress.indeterminate = NO;
+    [self updateActions];
     self.progress.doubleValue = 2;
     self.workerBuffer = [NSMutableData data];
     self.pendingWorkerError = nil;
-    [self setStatus:@"正在启动原版式翻译引擎…" error:NO];
+    [self setSymbol:@"doc.text" color:NSColor.controlAccentColor];
+    [self setStatus:@"正在准备…" error:NO];
 
     NSString *resources = NSBundle.mainBundle.resourcePath;
     NSString *worker = [resources stringByAppendingPathComponent:@"TrPaperWorker/TrPaperWorker"];
@@ -416,7 +447,7 @@ static NSString *LoadDeepSeekAPIKey(void) {
 }
 
 - (void)processWorkerLine:(NSString *)line {
-    if (![line hasPrefix:@"TRPAPER_EVENT "]) return;
+    if (!self.working || ![line hasPrefix:@"TRPAPER_EVENT "]) return;
     NSData *data = [[line substringFromIndex:14] dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *event = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![event isKindOfClass:NSDictionary.class]) return;
@@ -424,7 +455,9 @@ static NSString *LoadDeepSeekAPIKey(void) {
     NSString *message = event[@"message"];
     NSNumber *progress = event[@"progress"];
     if (progress) self.progress.doubleValue = progress.doubleValue;
-    if ([kind isEqualToString:@"stage"] || [kind isEqualToString:@"progress"]) {
+    if ([kind isEqualToString:@"progress"] && event[@"current"] && event[@"total"]) {
+        [self setStatus:[NSString stringWithFormat:@"正在翻译 · 第 %@ / %@ 页", event[@"current"], event[@"total"]] error:NO];
+    } else if ([kind isEqualToString:@"stage"] || [kind isEqualToString:@"progress"]) {
         [self setStatus:message ?: @"正在翻译…" error:NO];
     } else if ([kind isEqualToString:@"error"]) {
         self.pendingWorkerError = message ?: @"原版式翻译失败。";
@@ -433,56 +466,37 @@ static NSString *LoadDeepSeekAPIKey(void) {
 
 - (BOOL)isValidPDF:(NSURL *)URL {
     if (!URL) return NO;
-    NSData *prefix = [NSData dataWithContentsOfURL:URL options:NSDataReadingMappedIfSafe error:nil];
+    NSFileHandle *file = [NSFileHandle fileHandleForReadingFromURL:URL error:nil];
+    NSData *prefix = [file readDataUpToLength:5 error:nil];
+    [file closeAndReturnError:nil];
     return prefix.length >= 5 && memcmp(prefix.bytes, "%PDF-", 5) == 0;
 }
 
 - (void)finishWorkerSuccess {
     self.working = NO;
-    self.progress.indeterminate = NO;
-    [self.progress stopAnimation:nil];
     self.progress.doubleValue = 100;
-    self.revealButton.hidden = NO;
-    self.resetButton.hidden = NO;
-    self.chooseButton.enabled = YES;
-    [self setStatus:[NSString stringWithFormat:@"已保存原版式译文：%@", self.outputPDF.lastPathComponent] error:NO];
-    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[self.outputPDF]];
-}
-
-- (void)failWithData:(NSData *)data response:(NSHTTPURLResponse *)response error:(NSError *)error fallback:(NSString *)fallback {
-    NSString *message = error.localizedDescription;
-    if (!message && data.length) {
-        NSDictionary *JSON = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        message = JSON[@"error"][@"message"] ?: JSON[@"message"] ?: JSON[@"detail"];
-    }
-    switch (response.statusCode) {
-        case 401: message = @"DeepSeek API 密钥无效，请检查密钥。"; break;
-        case 402: message = @"DeepSeek 账户余额不足，请先充值。"; break;
-        case 408: message = @"PDF 上传或解析超时，请重试。"; break;
-        case 413: message = @"PDF 超过 DeepSeek 的 100 MB 或页数限制。"; break;
-        case 429: message = @"DeepSeek 当前请求过多，请稍后重试。"; break;
-        case 503: message = @"DeepSeek 服务繁忙，请稍后重试。"; break;
-        case 504: message = @"DeepSeek 文档解析超时，请重试。"; break;
-        default: break;
-    }
-    NSString *trace = response.allHeaderFields[@"x-trace-id"] ?: response.allHeaderFields[@"X-Trace-ID"];
-    if (trace.length) message = [NSString stringWithFormat:@"%@（Trace: %@）", message ?: fallback, trace];
-    [self finishWithError:message ?: fallback];
+    self.fileLabel.stringValue = self.outputPDF.lastPathComponent;
+    self.fileLabel.toolTip = self.outputPDF.path;
+    [self setSymbol:@"checkmark.circle" color:NSColor.systemGreenColor];
+    [self setStatus:@"已保存到“下载”" error:NO];
+    [self updateActions];
 }
 
 - (void)finishWithError:(NSString *)message {
     self.working = NO;
-    self.progress.indeterminate = NO;
-    [self.progress stopAnimation:nil];
+    self.outputPDF = nil;
     self.progress.doubleValue = 0;
-    self.chooseButton.enabled = YES;
-    self.translateButton.enabled = self.selectedPDF != nil;
+    self.translateButton.title = @"重试";
+    [self setSymbol:@"exclamationmark.circle" color:NSColor.systemOrangeColor];
     [self setStatus:message error:YES];
+    [self updateActions];
 }
 
 - (void)setStatus:(NSString *)message error:(BOOL)error {
     self.statusLabel.stringValue = message ?: @"";
-    self.statusLabel.textColor = error ? [NSColor colorWithRed:0.72 green:0.18 blue:0.18 alpha:1] : [NSColor colorWithWhite:0.42 alpha:1];
+    self.statusLabel.toolTip = error ? message : nil;
+    self.statusLabel.textColor = error ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
+    self.statusLabel.hidden = !message.length;
 }
 
 - (void)revealOutput:(id)sender {
@@ -495,14 +509,12 @@ static NSString *LoadDeepSeekAPIKey(void) {
     self.outputPDF = nil;
     self.pendingWorkerError = nil;
     self.workerBuffer = nil;
-    self.fileLabel.stringValue = @"尚未选择文件";
-    self.dropZone.headline.stringValue = @"拖入论文 PDF";
-    self.dropZone.detail.stringValue = @"或点击下方按钮选择文件";
-    self.translateButton.enabled = NO;
-    self.revealButton.hidden = YES;
-    self.resetButton.hidden = YES;
+    self.fileLabel.stringValue = @"将 PDF 拖到这里";
+    self.fileLabel.toolTip = nil;
     self.progress.doubleValue = 0;
-    [self setStatus:@"准备就绪" error:NO];
+    [self setSymbol:@"doc.badge.plus" color:NSColor.controlAccentColor];
+    [self setStatus:self.apiKey.length ? @"" : @"未找到 DeepSeek 密钥，请配置密钥后重新打开。" error:!self.apiKey.length];
+    [self updateActions];
 }
 @end
 

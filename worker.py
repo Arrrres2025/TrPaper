@@ -154,7 +154,7 @@ def main() -> int:
 
     work_dir = Path(tempfile.mkdtemp(prefix="trpaper-pdf2zh-"))
     try:
-        emit("stage", message="正在加载论文版面识别模型…", progress=4)
+        emit("stage", message="正在准备…", progress=4)
         from pdf2zh.doclayout import OnnxModel, set_backend
         from pdf2zh.high_level import translate
         from pdf2zh.markdown_export import build_document_blocks, write_media_manifest
@@ -164,11 +164,15 @@ def main() -> int:
         set_backend("cpu")
         model = OnnxModel(str(writable_model_path(model_path)))
 
-        emit("stage", message="正在识别图片、表格、公式和文字区域…", progress=7)
+        emit("stage", message="正在识别版面…", progress=7)
         assets_dir = work_dir / "assets"
         assets_dir.mkdir(parents=True, exist_ok=True)
         blocks = build_document_blocks(source, assets_dir, model)
         manifest_path = write_media_manifest(blocks, work_dir)
+        media_boxes = {}
+        for block in blocks:
+            if block.asset_path:
+                media_boxes.setdefault(block.page, []).append(block.bbox)
 
         with pymupdf.open(source) as source_document:
             page_count = source_document.page_count
@@ -190,7 +194,7 @@ def main() -> int:
             }
             emit(
                 "stage",
-                message=f"已定位参考文献：第 {reference_page + 1} 页；该标题及后续内容保留原文。",
+                message=f"参考文献从第 {reference_page + 1} 页起保留原文",
                 progress=27,
             )
 
@@ -222,13 +226,13 @@ def main() -> int:
             percent = 30 + int((current / total) * 60)
             emit(
                 "progress",
-                message=f"正在识别版面并翻译：第 {current}/{total} 页",
+                message=f"正在翻译 · 第 {current} / {total} 页",
                 current=current,
                 total=total,
                 progress=min(90, percent),
             )
 
-        emit("stage", message="正在分段调用 DeepSeek Flash 翻译…", progress=30)
+        emit("stage", message="正在翻译…", progress=30)
         results = translate(
             files=[str(source)],
             output=str(work_dir),
@@ -239,6 +243,7 @@ def main() -> int:
             thread=max(1, min(args.threads, 4)),
             callback=progress_callback,
             model=model,
+            media_boxes=media_boxes,
             envs={
                 "DEEPSEEK_API_KEY": api_key,
                 "DEEPSEEK_MODEL": "deepseek-flash",
@@ -252,8 +257,8 @@ def main() -> int:
         if not valid_pdf(mono_path):
             raise RuntimeError("pdf2zh 生成的文件不是有效 PDF。")
 
-        emit("stage", message="正在恢复原论文的图片、表格和公式…", progress=93)
-        restore_result = restore_translated_pdf_media(
+        emit("stage", message="正在还原图表和公式…", progress=93)
+        restore_translated_pdf_media(
             source_pdf=source,
             translated_pdf=mono_path,
             manifest_path=manifest_path,
@@ -261,7 +266,7 @@ def main() -> int:
         )
         emit(
             "stage",
-            message=f"已恢复 {int(restore_result.get('count', 0))} 个媒体区域，正在保存…",
+            message="正在保存…",
             progress=97,
         )
         destination.parent.mkdir(parents=True, exist_ok=True)

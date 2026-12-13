@@ -19,9 +19,11 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.2.0</string>
+    <string>3.3.4</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>11</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>按住 ⌘ 连按两次 C 时，将选区或本次浏览器复制的文字发送给 DeepSeek 翻译。</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>

@@ -2,7 +2,7 @@ import concurrent.futures
 import logging
 import re
 import unicodedata
-from enum import Enum
+from functools import lru_cache
 from string import Template
 from typing import Dict
 
@@ -13,8 +13,9 @@ from pdfminer.pdffont import PDFCIDFont, PDFUnicodeNotDefined
 from pdfminer.pdfinterp import PDFGraphicState, PDFResourceManager
 from pdfminer.utils import apply_matrix_pt, mult_matrix
 from pymupdf import Font
-from tenacity import retry, wait_fixed
+from tenacity import retry, stop_after_attempt, wait_fixed
 
+from pdf2zh.typesetting import Atom, fit_lines
 from pdf2zh.translator import (
     AnythingLLMTranslator,
     ArgosTranslator,
@@ -113,19 +114,40 @@ class PDFConverterEx(PDFConverter):
         self.cur_item.add(item)
         item.cid = cid  # hack 插入原字符编码
         item.font = font  # hack 插入原字符字体
+        item.source_style = (fontsize, scaling, rise)
         return item.adv
 
 
 class Paragraph:
-    def __init__(self, y, x, x0, x1, y0, y1, size, brk):
-        self.y: float = y  # 初始纵坐标
-        self.x: float = x  # 初始横坐标
-        self.x0: float = x0  # 左边界
-        self.x1: float = x1  # 右边界
-        self.y0: float = y0  # 上边界
-        self.y1: float = y1  # 下边界
-        self.size: float = size  # 字体大小
-        self.brk: bool = brk  # 换行标记
+    def __init__(self, first):
+        self.x = self.x0 = self.x1 = first.x0
+        self.y0, self.y1 = first.y0, first.y1
+        self.size = first.size
+        self.glyphs = []
+
+
+def _separate_blocks(prev, current, size):
+    """Model boxes can span columns; undetected text shares one class."""
+    em = max(prev.size, current.size, size, 1.0)
+    dy = current.y0 - prev.y0
+    if dy > 0.85 * em or dy < -1.85 * em:
+        return True
+    if abs(dy) < 0.45 * em:
+        return current.x0 - prev.x1 > 1.65 * em or prev.x0 - current.x1 > 1.65 * em
+    return False
+
+
+def _free_space_below(p, occupied):
+    """Borrow at most one line of verified whitespace within this column."""
+    h, w = occupied.shape
+    end = min(h, int(p.y0 - 0.12 * p.size))
+    start = max(0, int(end - 1.35 * p.size))
+    left, right = max(0, int(p.x0)), min(w, int(np.ceil(p.x1)))
+    if end <= start or right <= left:
+        return 0.0
+    obstacles = occupied[start:end, left:right].any(axis=1).nonzero()[0]
+    available = end - start if not obstacles.size else end - start - obstacles[-1] - 1
+    return max(0, available - max(1.5, p.size * 0.18))
 
 
 # fmt: off
@@ -182,13 +204,11 @@ class TranslateConverter(PDFConverterEx):
         var: list[list[LTChar]] = []    # 公式符号组栈
         varl: list[list[LTLine]] = []   # 公式线条组栈
         varf: list[float] = []          # 公式纵向偏移栈
-        vlen: list[float] = []          # 公式宽度栈
         # 全局
         lstk: list[LTLine] = []         # 全局线条栈
         xt: LTChar = None               # 上一个字符
         xt_cls: int = -1                # 上一个字符所属段落，保证无论第一个字符属于哪个类别都可以触发新段落
         vmax: float = ltpage.width / 4  # 行内公式最大宽度
-        ops: str = ""                   # 渲染结果
 
         def vflag(font: str, char: str):    # 匹配公式（和角标）字体
             if isinstance(font, bytes):     # 不一定能 decode，直接转 str
@@ -235,11 +255,25 @@ class TranslateConverter(PDFConverterEx):
                 # ltpage.height 可能是 fig 里面的高度，这里统一用 layout.shape
                 h, w = layout.shape
                 # 读取当前字符在 layout 中的类别
-                cx, cy = np.clip(int(child.x0), 0, w - 1), np.clip(int(child.y0), 0, h - 1)
+                cx = min(w - 1, max(0, int((child.x0 + child.x1) / 2)))
+                cy = min(h - 1, max(0, int((child.y0 + child.y1) / 2)))
                 cls = layout[cy, cx]
+                # A model box can end a few points before the final letter.
+                # Keep a contiguous word on one baseline together, but never
+                # extend into protected media (0) or a different text box.
+                if (cls == 1 and xt_cls > 1 and xt is not None
+                        and abs(xt.y0 - child.y0) < 0.15 * child.size
+                        and abs(child.x0 - xt.x1) < 0.15 * child.size
+                        and not xt.get_text().isspace()
+                        and not child.get_text().isspace()):
+                    cls = xt_cls
                 # 锚定文档中 bullet 的位置
                 if child.get_text() == "•":
                     cls = 0
+                if (xt is not None and cls == xt_cls and cls != 0
+                        and _separate_blocks(xt, child, pstk[-1].size)
+                        and (not vstk or abs(xt.y0 - child.y0) > pstk[-1].size)):
+                    xt_cls = -1
                 # 判定当前字符是否属于公式
                 if (                                                                                        # 判定当前字符是否属于公式
                     cls == 0                                                                                # 1. 类别为保留区域
@@ -288,16 +322,15 @@ class TranslateConverter(PDFConverterEx):
                             sstk[-1] += " "
                         elif child.x1 < xt.x0:      # 添加换行空格并标记原文段落存在换行
                             sstk[-1] += " "
-                            pstk[-1].brk = True
                     else:                           # 根据当前字符构建一个新的段落
                         sstk.append("")
-                        pstk.append(Paragraph(child.y0, child.x0, child.x0, child.x0, child.y0, child.y1, child.size, False))
+                        pstk.append(Paragraph(child))
+                pstk[-1].glyphs.append(child)
                 if not cur_v:                                               # 文字入栈
                     if (                                                    # 根据当前字符修正段落属性
                         child.size > pstk[-1].size                          # 1. 当前字符比段落字体大
                         or len(sstk[-1].strip()) == 1                       # 2. 当前字符为段落第二个文字（考虑首字母放大的情况）
                     ) and child.get_text() != " ":                          # 3. 当前字符不是空格
-                        pstk[-1].y -= child.size - pstk[-1].size            # 修正段落初始纵坐标，假设两个不同大小字符的上边界对齐
                         pstk[-1].size = child.size
                     sstk[-1] += child.get_text()
                 else:                                                       # 公式入栈
@@ -337,17 +370,12 @@ class TranslateConverter(PDFConverterEx):
             var.append(vstk)
             varl.append(vlstk)
             varf.append(vfix)
-        log.debug("\n==========[VSTACK]==========\n")
-        for id, v in enumerate(var):  # 计算公式宽度
-            l = max([vch.x1 for vch in v]) - v[0].x0
-            log.debug(f'< {l:.1f} {v[0].x0:.1f} {v[0].y0:.1f} {v[0].cid} {v[0].fontname} {len(varl[id])} > v{id} = {"".join([ch.get_text() for ch in v])}')
-            vlen.append(l)
 
         ############################################################
         # B. 段落翻译
         log.debug("\n==========[SSTACK]==========\n")
 
-        @retry(wait=wait_fixed(1))
+        @retry(wait=wait_fixed(1), stop=stop_after_attempt(3), reraise=True)
         def worker(item: tuple[int, str]):  # 多线程翻译
             paragraph_index, s = item
             if not s.strip() or re.match(r"^\{v\d+\}$", s):  # 空白和公式不翻译
@@ -356,7 +384,7 @@ class TranslateConverter(PDFConverterEx):
                 # Markdown/layout bboxes use top-left coordinates, while
                 # PDFMiner paragraphs use bottom-left coordinates. Skip the
                 # References heading itself and every paragraph below it.
-                cutoff_y = float(ltpage.height) - self.reference_y_top
+                cutoff_y = self.layout[ltpage.pageid].shape[0] - self.reference_y_top
                 paragraph_top = float(pstk[paragraph_index].y1)
                 tolerance = max(4.0, float(pstk[paragraph_index].size) * 0.5)
                 if paragraph_top <= cutoff_y + tolerance:
@@ -385,162 +413,136 @@ class TranslateConverter(PDFConverterEx):
             else:
                 return "".join(["%02x" % ord(c) for c in cstk])
 
-        # 根据目标语言获取默认行距
-        LANG_LINEHEIGHT_MAP = {
-            "zh-cn": 1.4, "zh-tw": 1.4, "zh-hans": 1.4, "zh-hant": 1.4, "zh": 1.4,
-            "ja": 1.1, "ko": 1.2, "en": 1.2, "ar": 1.0, "ru": 0.8, "uk": 0.8, "ta": 0.8
-        }
-        default_line_height = LANG_LINEHEIGHT_MAP.get(self.translator.lang_out.lower(), 1.1) # 小语种默认1.1
-        _x, _y = 0, 0
-        ops_list = []
+        def text_op(font, size, x, y, encoded):
+            return f"/{font} {size:f} Tf 1 0 0 1 {x:f} {y:f} Tm [<{encoded}>] TJ "
 
-        def gen_op_txt(font, size, x, y, rtxt):
-            return f"/{font} {size:f} Tf 1 0 0 1 {x:f} {y:f} Tm [<{rtxt}>] TJ "
+        def rule_op(line, scale=1.0, dx=0.0, dy=0.0):
+            (x, y), (end_x, end_y) = line.pts[:2]
+            return (f"ET q 1 0 0 1 {dx+x*scale:f} {dy+y*scale:f} cm [] 0 d 0 J "
+                    f"{line.linewidth*scale:f} w 0 0 m {(end_x-x)*scale:f} "
+                    f"{(end_y-y)*scale:f} l S Q BT ")
 
-        def gen_op_line(x, y, xlen, ylen, linewidth):
-            return f"ET q 1 0 0 1 {x:f} {y:f} cm [] 0 d 0 J {linewidth:f} w 0 0 m {xlen:f} {ylen:f} l S Q BT "
+        def original_glyph(ch, scale=1.0, dx=0.0, dy=0.0):
+            font = self.fontid[ch.font]
+            size, stretch, rise = ch.source_style
+            a, b, c, d, x, y = ch.matrix
+            x, y = dx + (x + c * rise) * scale, dy + (y + d * rise) * scale
+            return (f"/{font} {size*scale:f} Tf {a*stretch:f} {b*stretch:f} "
+                    f"{c:f} {d:f} {x:f} {y:f} Tm [<{raw_string(font, chr(ch.cid))}>] TJ ")
 
-        for id, new in enumerate(news):
-            x: float = pstk[id].x                       # 段落初始横坐标
-            y: float = pstk[id].y                       # 段落初始纵坐标
-            x0: float = pstk[id].x0                     # 段落左边界
-            x1: float = pstk[id].x1                     # 段落右边界
-            height: float = pstk[id].y1 - pstk[id].y0   # 段落高度
-            size: float = pstk[id].size                 # 段落字体大小
-            brk: bool = pstk[id].brk                    # 段落换行标记
-            cstk: str = ""                              # 当前文字栈
-            fcur: str = None                            # 当前字体 ID
-            lidx = 0                                    # 记录换行次数
-            tx = x
-            fcur_ = fcur
-            ptr = 0
-            log.debug(f"< {y} {x} {x0} {x1} {size} {brk} > {sstk[id]} | {new}")
+        @lru_cache(maxsize=4096)
+        def measure(ch):
+            try:
+                if self.fontmap["tiro"].to_unichr(ord(ch)) == ch:
+                    return "tiro", self.fontmap["tiro"].char_width(ord(ch))
+            except (KeyError, PDFUnicodeNotDefined, ValueError, OverflowError):
+                pass
+            return self.noto_name, self.noto.char_lengths(ch, 1)[0]
 
-            ops_vals: list[dict] = []
+        # Treat the ink of a formula as a unit. Measure and paint with exactly
+        # the same origin, offsets and scale, including fraction rules.
+        pattern = re.compile(r"\{\s*v\s*(\d+(?:\s+\d+)*)\s*\}", re.I)
 
-            while ptr < len(new):
-                vy_regex = re.match(
-                    r"\{\s*v([\d\s]+)\}", new[ptr:], re.IGNORECASE
-                )  # 匹配 {vn} 公式标记
-                mod = 0  # 文字修饰符
-                if vy_regex:  # 加载公式
-                    ptr += len(vy_regex.group(0))
-                    try:
-                        vid = int(vy_regex.group(1).replace(" ", ""))
-                        adv = vlen[vid]
-                    except Exception:
-                        continue  # 翻译器可能会自动补个越界的公式标记
-                    if var[vid][-1].get_text() and unicodedata.category(var[vid][-1].get_text()[0]) in ["Lm", "Mn", "Sk"]:  # 文字修饰符
-                        mod = var[vid][-1].width
-                else:  # 加载文字
-                    ch = new[ptr]
-                    fcur_ = None
-                    try:
-                        if fcur_ is None and self.fontmap["tiro"].to_unichr(ord(ch)) == ch:
-                            fcur_ = "tiro"  # 默认拉丁字体
-                    except Exception:
-                        pass
-                    if fcur_ is None:
-                        fcur_ = self.noto_name  # 默认非拉丁字体
-                    if fcur_ == self.noto_name: # FIXME: change to CONST
-                        adv = self.noto.char_lengths(ch, size)[0]
+        def formula_ids(text):
+            return [int("".join(m[1].split())) for m in pattern.finditer(text)]
+
+        def atoms_for(text, size):
+            atoms = []
+            origins = {}
+            pos = 0
+            for m in pattern.finditer(text):
+                for ch in text[pos:m.start()]:
+                    font, advance = measure(ch)
+                    atoms.append(Atom(ch, advance * size, font))
+                pos = m.end()
+                vid = int("".join(m[1].split()))
+                glyphs = var[vid]
+                rules = varl[vid]
+                ox = min(g.x0 for g in glyphs)
+                right = max(g.x1 for g in glyphs)
+                oy = glyphs[0].y0 - varf[vid]
+                top = max(g.y0 + 0.88 * g.size for g in glyphs)
+                bottom = min(g.y0 - 0.12 * g.size for g in glyphs)
+                for rule in rules:
+                    ox, right = min(ox, rule.x0), max(right, rule.x1)
+                    top, bottom = max(top, rule.y1), min(bottom, rule.y0)
+                origins[vid] = ox, oy
+                atoms.append(Atom(m[0], right - ox, formula=vid,
+                                  ascent=top - oy, descent=oy - bottom))
+            for ch in text[pos:]:
+                font, advance = measure(ch)
+                atoms.append(Atom(ch, advance * size, font))
+            return atoms, origins
+
+        if not pstk and not lstk:
+            return ""
+        occupied = self.layout[ltpage.pageid] == 0
+        for p in pstk:
+            # Mark all source paragraphs before laying out any translations,
+            # even if the PDF streams draw the next paragraph first.
+            y0 = max(0, int(p.y0 - 0.12 * p.size))
+            y1 = max(0, int(np.ceil(p.y1 - 0.12 * p.size)))
+            occupied[y0:y1, max(0, int(p.x0)):max(0, int(np.ceil(p.x1)))] = True
+        for rule in lstk:
+            occupied[max(0, int(rule.y0)-1):max(0, int(rule.y1)+2),
+                     max(0, int(rule.x0)):max(0, int(rule.x1)+1)] = True
+
+        ops = []
+        for paragraph, source, translated in zip(pstk, sstk, news):
+            translated = re.sub(r"\s+", " ", translated or "").strip()
+            ids = formula_ids(source)
+            width = paragraph.x1 - paragraph.x0
+            height = paragraph.y1 - paragraph.y0
+            if (not translated or translated == re.sub(r"\s+", " ", source).strip()
+                    or min(width, height, paragraph.size) <= 0
+                    or sorted(ids) != sorted(formula_ids(translated))
+                    or any(i >= len(var) for i in ids)):
+                # Do not reflow references, charts, standalone equations or
+                # a translation with missing / duplicated math placeholders.
+                ops.extend(original_glyph(g) for g in paragraph.glyphs)
+                for vid in ids:
+                    if vid < len(varl):
+                        ops.extend(rule_op(l) for l in varl[vid] if l.linewidth < 5)
+                continue
+
+            atoms, origins = atoms_for(translated, paragraph.size)
+            scale, lines = fit_lines(atoms, width, height, paragraph.size,
+                                     paragraph.x - paragraph.x0)
+            if scale < 0.88 and isinstance(ltpage, LTPage):
+                extra = _free_space_below(paragraph, occupied)
+                if extra > 0:
+                    bigger, trial = fit_lines(atoms, width, height + extra,
+                                              paragraph.size, paragraph.x - paragraph.x0)
+                    if bigger > scale + 0.02:
+                        scale, lines = bigger, trial
+            # PDFMiner's descent is zeroed in pdfinterp: y0 is the lowest
+            # baseline, not the bottom of the ink. Top-align shorter translations.
+            top = paragraph.y1 - 0.12 * paragraph.size
+            for line in lines:
+                x = paragraph.x0 + line.x
+                y = top - line.baseline
+                buffer = []
+                start = x
+                font = None
+                for a in line.atoms:
+                    if buffer and (a.formula is not None or a.font != font):
+                        ops.append(text_op(font, paragraph.size * scale, start, y,
+                                           raw_string(font, "".join(buffer))))
+                        buffer.clear()
+                    if a.formula is not None:
+                        ox, oy = origins[a.formula]
+                        dx, dy = x - ox * scale, y - oy * scale
+                        ops.extend(original_glyph(g, scale, dx, dy) for g in var[a.formula])
+                        ops.extend(rule_op(l, scale, dx, dy) for l in varl[a.formula]
+                                   if l.linewidth < 5)
                     else:
-                        adv = self.fontmap[fcur_].char_width(ord(ch)) * size
-                    ptr += 1
-                if (                                # 输出文字缓冲区
-                    fcur_ != fcur                   # 1. 字体更新
-                    or vy_regex                     # 2. 插入公式
-                    or x + adv > x1 + 0.1 * size    # 3. 到达右边界（可能一整行都被符号化，这里需要考虑浮点误差）
-                ):
-                    if cstk:
-                        ops_vals.append({
-                            "type": OpType.TEXT,
-                            "font": fcur,
-                            "size": size,
-                            "x": tx,
-                            "dy": 0,
-                            "rtxt": raw_string(fcur, cstk),
-                            "lidx": lidx
-                        })
-                        cstk = ""
-                if brk and x + adv > x1 + 0.1 * size:  # 到达右边界且原文段落存在换行
-                    x = x0
-                    lidx += 1
-                if vy_regex:  # 插入公式
-                    fix = 0
-                    if fcur is not None:  # 段落内公式修正纵向偏移
-                        fix = varf[vid]
-                    for vch in var[vid]:  # 排版公式字符
-                        vc = chr(vch.cid)
-                        ops_vals.append({
-                            "type": OpType.TEXT,
-                            "font": self.fontid[vch.font],
-                            "size": vch.size,
-                            "x": x + vch.x0 - var[vid][0].x0,
-                            "dy": fix + vch.y0 - var[vid][0].y0,
-                            "rtxt": raw_string(self.fontid[vch.font], vc),
-                            "lidx": lidx
-                        })
-                        if log.isEnabledFor(logging.DEBUG):
-                            lstk.append(LTLine(0.1, (_x, _y), (x + vch.x0 - var[vid][0].x0, fix + y + vch.y0 - var[vid][0].y0)))
-                            _x, _y = x + vch.x0 - var[vid][0].x0, fix + y + vch.y0 - var[vid][0].y0
-                    for l in varl[vid]:  # 排版公式线条
-                        if l.linewidth < 5:  # hack 有的文档会用粗线条当图片背景
-                            ops_vals.append({
-                                "type": OpType.LINE,
-                                "x": l.pts[0][0] + x - var[vid][0].x0,
-                                "dy": l.pts[0][1] + fix - var[vid][0].y0,
-                                "linewidth": l.linewidth,
-                                "xlen": l.pts[1][0] - l.pts[0][0],
-                                "ylen": l.pts[1][1] - l.pts[0][1],
-                                "lidx": lidx
-                            })
-                else:  # 插入文字缓冲区
-                    if not cstk:  # 单行开头
-                        tx = x
-                        if x == x0 and ch == " ":  # 消除段落换行空格
-                            adv = 0
-                        else:
-                            cstk += ch
-                    else:
-                        cstk += ch
-                adv -= mod # 文字修饰符
-                fcur = fcur_
-                x += adv
-                if log.isEnabledFor(logging.DEBUG):
-                    lstk.append(LTLine(0.1, (_x, _y), (x, y)))
-                    _x, _y = x, y
-            # 处理结尾
-            if cstk:
-                ops_vals.append({
-                    "type": OpType.TEXT,
-                    "font": fcur,
-                    "size": size,
-                    "x": tx,
-                    "dy": 0,
-                    "rtxt": raw_string(fcur, cstk),
-                    "lidx": lidx
-                })
+                        if not buffer:
+                            font, start = a.font, x
+                        buffer.append(a.text)
+                    x += a.width * scale
+                if buffer:
+                    ops.append(text_op(font, paragraph.size * scale, start, y,
+                                       raw_string(font, "".join(buffer))))
 
-            line_height = default_line_height
-
-            while (lidx + 1) * size * line_height > height and line_height >= 1:
-                line_height -= 0.05
-
-            for vals in ops_vals:
-                if vals["type"] == OpType.TEXT:
-                    ops_list.append(gen_op_txt(vals["font"], vals["size"], vals["x"], vals["dy"] + y - vals["lidx"] * size * line_height, vals["rtxt"]))
-                elif vals["type"] == OpType.LINE:
-                    ops_list.append(gen_op_line(vals["x"], vals["dy"] + y - vals["lidx"] * size * line_height, vals["xlen"], vals["ylen"], vals["linewidth"]))
-
-        for l in lstk:  # 排版全局线条
-            if l.linewidth < 5:  # hack 有的文档会用粗线条当图片背景
-                ops_list.append(gen_op_line(l.pts[0][0], l.pts[0][1], l.pts[1][0] - l.pts[0][0], l.pts[1][1] - l.pts[0][1], l.linewidth))
-
-        ops = f"BT {''.join(ops_list)}ET "
-        return ops
-
-
-class OpType(Enum):
-    TEXT = "text"
-    LINE = "line"
+        ops.extend(rule_op(line) for line in lstk if line.linewidth < 5)
+        return f"BT {''.join(ops)}ET "

@@ -87,6 +87,7 @@ def translate_patch(
     envs: Dict = None,
     prompt: Template = None,
     ignore_cache: bool = False,
+    media_boxes: Optional[Dict] = None,
     **kwarg: Any,
 ) -> None:
     rsrcmgr = PDFResourceManager()
@@ -156,6 +157,12 @@ def translate_patch(
                         np.clip(int(h - y0 + 1), 0, h - 1),
                     )
                     box[y0:y1, x0:x1] = 0
+            # Use the same protected areas as the final image overlay. A
+            # figure found only by the 2x retry must also block reflow here.
+            for x0, y0, x1, y1 in (media_boxes or {}).get(pageno, ()):
+                left, right = max(0, int(x0 - 1)), min(w, int(np.ceil(x1 + 1)))
+                bottom, top = max(0, int(h - y1 - 1)), min(h, int(np.ceil(h - y0 + 1)))
+                box[bottom:top, left:right] = 0
             layout[page.pageno] = box
             # 新建一个 xref 存放新指令流
             page.page_xref = doc_zh.get_new_xref()  # hack 插入页面的新 xref
@@ -163,6 +170,7 @@ def translate_patch(
             doc_zh.update_stream(page.page_xref, b"")
             doc_zh[page.pageno].set_contents(page.page_xref)
             interpreter.process_page(page)
+            del layout[page.pageno]
 
     device.close()
     return obj_patch
@@ -184,6 +192,7 @@ def translate_stream(
     prompt: Template = None,
     skip_subset_fonts: bool = False,
     ignore_cache: bool = False,
+    media_boxes: Optional[Dict] = None,
     **kwarg: Any,
 ):
     font_list = [("tiro", None)]
@@ -319,6 +328,7 @@ def translate(
     prompt: Template = None,
     skip_subset_fonts: bool = False,
     ignore_cache: bool = False,
+    media_boxes: Optional[Dict] = None,
     **kwarg: Any,
 ):
     if not files:
@@ -335,6 +345,7 @@ def translate(
     result_files = []
 
     for file in files:
+        downloaded = False
         if type(file) is str and (
             file.startswith("http://") or file.startswith("https://")
         ):
@@ -348,6 +359,7 @@ def translate(
                         print(f"Writing the file: {file}...")
                         tmp_file.write(r.content)
                         file = tmp_file.name
+                        downloaded = True
                 else:
                     r.raise_for_status()
             except Exception as e:
@@ -382,7 +394,9 @@ def translate(
         temp_dir = Path(tempfile.gettempdir())
         file_path = Path(file)
         try:
-            if file_path.exists() and file_path.resolve().is_relative_to(
+            # A PDF dropped from another app may live in the system temp
+            # folder. Keep it available for the final media restoration pass.
+            if (downloaded or _converted_pdf) and file_path.exists() and file_path.resolve().is_relative_to(
                 temp_dir.resolve()
             ):
                 file_path.unlink(missing_ok=True)

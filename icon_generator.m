@@ -1,59 +1,40 @@
 #import <Cocoa/Cocoa.h>
 
-static void DrawRoundedRect(NSRect rect, CGFloat radius, NSColor *color) {
-    [color setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius yRadius:radius] fill];
-}
-
+// The approved art is a 1254 px square preview. Render its tile inside a
+// continuous-corner mask, leaving transparent padding for the Dock.
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc != 3) return 2;
-        NSString *output = [NSString stringWithUTF8String:argv[1]];
-        CGFloat size = (CGFloat)atoi(argv[2]);
-        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
-            initWithBitmapDataPlanes:NULL
-            pixelsWide:(NSInteger)size
-            pixelsHigh:(NSInteger)size
-            bitsPerSample:8
-            samplesPerPixel:4
-            hasAlpha:YES
-            isPlanar:NO
-            colorSpaceName:NSCalibratedRGBColorSpace
-            bytesPerRow:0
-            bitsPerPixel:0];
+        if (argc != 4) return 2;
+        NSImage *art = [[NSImage alloc] initWithContentsOfFile:@(argv[3])];
+        if (!art) return 3;
+        CGFloat size = atoi(argv[2]);
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+            pixelsWide:size pixelsHigh:size bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+            isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
         [NSGraphicsContext saveGraphicsState];
-        [NSGraphicsContext setCurrentContext:[NSGraphicsContext graphicsContextWithBitmapImageRep:rep]];
-        [[NSColor clearColor] setFill];
-        NSRectFill(NSMakeRect(0, 0, size, size));
-
-        CGFloat inset = size * 0.08;
-        NSRect tile = NSInsetRect(NSMakeRect(0, 0, size, size), inset, inset);
-        DrawRoundedRect(tile, size * 0.22, [NSColor colorWithRed:0.12 green:0.20 blue:0.32 alpha:1.0]);
-
-        NSRect paper = NSMakeRect(size * 0.25, size * 0.18, size * 0.50, size * 0.64);
-        DrawRoundedRect(paper, size * 0.055, [NSColor colorWithWhite:1 alpha:0.97]);
-        [[NSColor colorWithRed:0.31 green:0.70 blue:0.86 alpha:1.0] setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(size * 0.33, size * 0.61, size * 0.34, size * 0.045)
-                                         xRadius:size * 0.02 yRadius:size * 0.02] fill];
-        [[NSColor colorWithWhite:0.70 alpha:1.0] setFill];
-        for (NSInteger index = 0; index < 3; index++) {
-            CGFloat width = index == 2 ? size * 0.22 : size * 0.34;
-            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(size * 0.33, size * (0.50 - index * 0.09), width, size * 0.028)
-                                             xRadius:size * 0.014 yRadius:size * 0.014] fill];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+        NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationHigh;
+        NSRectFillUsingOperation(NSMakeRect(0, 0, size, size), NSCompositingOperationClear);
+        NSBezierPath *tile = [NSBezierPath bezierPath];
+        for (int i = 0; i < 4; i++) {
+            NSAffineTransform *t = [NSAffineTransform transform];
+            [t translateXBy:size/2 yBy:size/2];
+            [t rotateByDegrees:90*i];
+            [t scaleBy:size*0.4];
+            NSPoint start = [t transformPoint:NSMakePoint(0.40, -1)];
+            if (!i) [tile moveToPoint:start]; else [tile lineToPoint:start];
+            [tile curveToPoint:[t transformPoint:NSMakePoint(1, -0.40)]
+                 controlPoint1:[t transformPoint:NSMakePoint(0.84, -1)]
+                 controlPoint2:[t transformPoint:NSMakePoint(1, -0.84)]];
         }
-
-        NSDictionary *attributes = @{
-            NSFontAttributeName: [NSFont boldSystemFontOfSize:size * 0.16],
-            NSForegroundColorAttributeName: [NSColor colorWithRed:0.12 green:0.20 blue:0.32 alpha:1.0]
-        };
-        NSString *mark = @"译";
-        NSSize markSize = [mark sizeWithAttributes:attributes];
-        [mark drawAtPoint:NSMakePoint((size - markSize.width) / 2.0, size * 0.20)
-           withAttributes:attributes];
-
+        [tile closePath];
+        [tile addClip];
+        art.size = NSMakeSize(1254, 1254);
+        [art drawInRect:NSInsetRect(NSMakeRect(0, 0, size, size), size*0.1, size*0.1)
+               fromRect:NSMakeRect(142, 136, 970, 970)
+              operation:NSCompositingOperationSourceOver fraction:1];
         [NSGraphicsContext restoreGraphicsState];
         NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        return [png writeToFile:output atomically:YES] ? 0 : 3;
+        return [png writeToFile:@(argv[1]) atomically:YES] ? 0 : 4;
     }
 }
-

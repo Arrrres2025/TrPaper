@@ -17,6 +17,7 @@ TrPaper-specific changes include:
 
 - a native AppKit application and self-contained macOS packaging;
 - DeepSeek Flash as the translation service;
+- width- and height-constrained typesetting for translated text and inline math;
 - restoration of pictures, tables, vector graphics, and formulas after
   translation;
 - automatic preservation of the References section and subsequent pages;
